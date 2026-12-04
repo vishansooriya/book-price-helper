@@ -2375,6 +2375,91 @@ try:
 except Exception as _ui_err:
     print(f"ShelfVibe UI hook skipped: {_ui_err}")
 
+@app.after_request
+def _fix_select_stores_missing_price(response):
+    content_type = response.headers.get("Content-Type", "")
+    if "text/html" not in content_type or response.status_code != 200:
+        return response
+    html = response.get_data(as_text=True)
+    marker = "<!-- sv-missing-price-fix -->"
+    if marker in html or "</body>" not in html:
+        return response
+
+    fix_script = f"""
+    {marker}
+    <script>
+    (function () {{
+      function isMissingPriceText(text) {{
+        const t = (text || "").replace(/\\s+/g, " ").trim().toLowerCase();
+        if (!t) return false;
+        return (
+          t.includes("no price") ||
+          t.includes("sheet: -") ||
+          t.includes("sheet: —") ||
+          t.includes("sheet: n/a") ||
+          t.endsWith(": - lkr") ||
+          t.endsWith(": — lkr") ||
+          t === "- lkr" ||
+          t === "—" ||
+          t === "-"
+        );
+      }}
+
+      function updateSelectedCount() {{
+        const storeList = document.querySelector("#storeList, #storesList, .store-list, .bookstore-list") || document;
+        const boxes = Array.from(storeList.querySelectorAll('input[type="checkbox"]'));
+        const checkedCount = boxes.filter((cb) => cb.checked).length;
+        const heading = Array.from(document.querySelectorAll("h1, h2, h3, h4, label, span, div")).find((el) =>
+          (el.textContent || "").includes("Select Bookstores to Check")
+        );
+        if (heading) {{
+          heading.innerHTML = heading.innerHTML.replace(/\\(\\d+\\s+selected\\)/i, `(${{checkedCount}} selected)`);
+        }}
+      }}
+
+      function selectMissingPriceStores() {{
+        const storeList = document.querySelector("#storeList, #storesList, .store-list, .bookstore-list") || document;
+        const checkboxes = Array.from(storeList.querySelectorAll('input[type="checkbox"]'));
+        let matchedAny = false;
+
+        checkboxes.forEach((cb) => {{
+          const row = cb.closest("tr, li, .store-row, .bookstore-item, .checkbox-row, label, div") || cb.parentElement;
+          const rowText = row ? (row.innerText || row.textContent || "") : "";
+          const shouldCheck = isMissingPriceText(rowText);
+
+          if (shouldCheck) {{
+            matchedAny = true;
+            if (!cb.checked) {{
+              cb.checked = true;
+              cb.dispatchEvent(new Event("change", {{ bubbles: true }}));
+              cb.dispatchEvent(new Event("input", {{ bubbles: true }}));
+            }}
+          }} else if (cb.checked) {{
+            cb.checked = false;
+            cb.dispatchEvent(new Event("change", {{ bubbles: true }}));
+            cb.dispatchEvent(new Event("input", {{ bubbles: true }}));
+          }}
+        }});
+
+        if (matchedAny) {{
+          updateSelectedCount();
+        }}
+      }}
+
+      document.addEventListener("click", function (event) {{
+        const btn = event.target.closest("button, a, [role='button']");
+        if (!btn) return;
+        const label = (btn.innerText || btn.textContent || "").trim().toLowerCase();
+        if (label.includes("select stores missing price")) {{
+          setTimeout(selectMissingPriceStores, 30);
+        }}
+      }}, true);
+    }})();
+    </script>
+    """
+    response.set_data(html.replace("</body>", f"{fix_script}\n</body>", 1))
+    return response
+
 if __name__ == "__main__":
   print(
       "Open http://127.0.0.1:5000 locally or via your Tailscale IP on port"
