@@ -167,19 +167,19 @@ SIDEBAR_AND_NAV_SNIPPET = """
     padding: 9px 14px;
     border-radius: 10px;
     border: 1px solid rgba(255, 255, 255, 0.16);
-    background: rgba(15, 23, 42, 0.9);
+    background: rgba(15, 23, 42, 0.92);
     color: #f8fafc;
     font-size: 14px;
     font-weight: 600;
     cursor: pointer;
-    margin-bottom: 8px;
+    margin: 8px 12px;
   }
   .sv-sidebar-backdrop {
     display: none;
     position: fixed;
     inset: 0;
     background: rgba(2, 6, 23, 0.68);
-    z-index: 998;
+    z-index: 9998;
   }
   .sv-sidebar-backdrop.open { display: block; }
   .sv-sidebar-drawer {
@@ -187,14 +187,14 @@ SIDEBAR_AND_NAV_SNIPPET = """
     top: 0;
     left: 0;
     bottom: 0;
-    width: 270px;
+    width: 275px;
     background: #0b0e1c;
     border-right: 1px solid rgba(255, 255, 255, 0.14);
     padding: 20px 16px;
     box-sizing: border-box;
     transform: translateX(-100%);
     transition: transform 0.25s ease;
-    z-index: 999;
+    z-index: 9999;
     display: flex;
     flex-direction: column;
     gap: 8px;
@@ -226,8 +226,8 @@ SIDEBAR_AND_NAV_SNIPPET = """
     padding: 11px 14px;
     border-radius: 10px;
     color: #e2e8f0;
-    background: rgba(255, 255, 255, 0.03);
-    border: 1px solid rgba(255, 255, 255, 0.06);
+    background: rgba(255, 255, 255, 0.04);
+    border: 1px solid rgba(255, 255, 255, 0.08);
     font-size: 14px;
     font-weight: 500;
     cursor: pointer;
@@ -235,10 +235,21 @@ SIDEBAR_AND_NAV_SNIPPET = """
   }
   .sv-drawer-link:hover {
     border-color: #a855f7;
-    background: rgba(168, 85, 247, 0.14);
+    background: rgba(168, 85, 247, 0.16);
+  }
+  .sv-cloud-key-note {
+    margin-top: 10px;
+    padding: 12px;
+    border-radius: 10px;
+    background: rgba(56, 189, 248, 0.08);
+    border: 1px solid rgba(56, 189, 248, 0.25);
+    color: #cbd5e1;
+    font-size: 12px;
+    line-height: 1.45;
   }
   @media (max-width: 860px) {
     .sv-drawer-toggle { display: inline-flex; }
+    .sv-top-menu-bar { display: none !important; }
   }
 </style>
 
@@ -249,6 +260,9 @@ SIDEBAR_AND_NAV_SNIPPET = """
     <button type="button" class="sv-drawer-close" id="svSidebarClose">&times;</button>
   </div>
   <div id="svDynamicDrawerItems"></div>
+  <div class="sv-cloud-key-note">
+    <strong>Cloud Keys Note:</strong> API keys stay in <code>api_keys.json</code> on your PC and are not copied to PythonAnywhere automatically. Open <strong>API Keys</strong> to add or paste them once.
+  </div>
 </aside>
 
 <script>
@@ -268,54 +282,40 @@ SIDEBAR_AND_NAV_SNIPPET = """
       backdrop.classList.remove('open');
     }
 
-    const candidates = Array.from(document.querySelectorAll('nav a, nav button, header a, header button, [role="tab"], .nav-link, .tab-btn'));
-    const menuLabels = ['home', 'by bookstore', 'compare book', 'add & mark bought', 'results & sync', 'api keys', 'refresh sheet'];
-    const matched = [];
+    const targets = ['Home', 'By Bookstore', 'Compare Book', 'Add & Mark Bought', 'Results & Sync', 'API Keys', 'Refresh Sheet'];
+    const allClickables = Array.from(document.querySelectorAll('a, button, [role="tab"], .nav-link, .tab-btn'));
 
-    menuLabels.forEach((labelText) => {
-      const found = candidates.find((el) => {
+    targets.forEach((label) => {
+      const match = allClickables.find((el) => {
         if (el.id === 'svMobileMenuBtn' || el.closest('#svSidebarDrawer')) return false;
         const txt = (el.innerText || el.textContent || '').trim().toLowerCase();
-        return txt === labelText || txt.startsWith(labelText);
+        return txt === label.toLowerCase() || txt.startsWith(label.toLowerCase());
       });
-      if (found) matched.push(found);
-    });
+      if (!match) return;
 
-    const itemsToRender = matched.length > 0 ? matched : candidates.filter((el) => {
-      if (el.id === 'svMobileMenuBtn' || el.closest('#svSidebarDrawer')) return false;
-      const txt = (el.innerText || '').trim();
-      return txt.length > 0 && txt.length < 35;
-    });
-
-    itemsToRender.forEach((origEl) => {
       const btn = document.createElement('button');
       btn.type = 'button';
       btn.className = 'sv-drawer-link';
-      btn.textContent = (origEl.innerText || origEl.textContent || '').trim();
+      btn.textContent = label;
       btn.addEventListener('click', () => {
         closeDrawer();
-        if (origEl.tagName === 'A' && origEl.href && !origEl.href.endsWith('#')) {
-          window.location.href = origEl.href;
+        if (match.tagName === 'A' && match.getAttribute('href') && !match.getAttribute('href').startsWith('#') && !match.getAttribute('href').startsWith('javascript')) {
+          window.location.href = match.href;
         } else {
-          origEl.click();
+          match.click();
         }
       });
       listContainer.appendChild(btn);
     });
 
-    const headerTarget = document.querySelector('header, nav, .topbar, .navbar') || document.body;
-    if (headerTarget && !document.getElementById('svMobileMenuBtn')) {
+    if (!document.getElementById('svMobileMenuBtn')) {
       const btn = document.createElement('button');
       btn.type = 'button';
       btn.id = 'svMobileMenuBtn';
       btn.className = 'sv-drawer-toggle';
       btn.innerHTML = '&#9776; Menu';
       btn.addEventListener('click', openDrawer);
-      if (headerTarget === document.body) {
-        document.body.insertBefore(btn, document.body.firstChild);
-      } else {
-        headerTarget.insertBefore(btn, headerTarget.firstChild);
-      }
+      document.body.insertBefore(btn, document.body.firstChild);
     }
 
     if (closeBtn) closeBtn.addEventListener('click', closeDrawer);
