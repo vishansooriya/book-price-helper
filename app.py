@@ -2348,6 +2348,32 @@ def api_clear():
   save_results([])
   return jsonify({"ok": True})
 
+try:
+    from shelfvibe_ui import (
+        LOGIN_STAGE_CSS,
+        LOGIN_SHELF_HTML,
+        LOGIN_SHELF_END_AND_SCRIPT,
+        SIDEBAR_AND_NAV_SNIPPET,
+    )
+
+    @app.after_request
+    def _inject_shelfvibe_ui(response):
+        content_type = response.headers.get("Content-Type", "")
+        if "text/html" not in content_type or response.status_code != 200:
+            return response
+        html = response.get_data(as_text=True)
+        if 'name="passcode"' in html and "sv-login-stage" not in html:
+            html = html.replace("</head>", f"{LOGIN_STAGE_CSS}\n</head>", 1)
+            if "<form" in html:
+                html = html.replace("<form", f"{LOGIN_SHELF_HTML}<form", 1)
+                html = html.replace("</form>", f"</form>{LOGIN_SHELF_END_AND_SCRIPT}", 1)
+            response.set_data(html)
+        elif "sv-sidebar-drawer" not in html and "</body>" in html:
+            html = html.replace("</body>", f"{SIDEBAR_AND_NAV_SNIPPET}\n</body>", 1)
+            response.set_data(html)
+        return response
+except Exception as _ui_err:
+    print(f"ShelfVibe UI hook skipped: {_ui_err}")
 
 if __name__ == "__main__":
   print(
