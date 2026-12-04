@@ -1,11 +1,21 @@
 import asyncio
+from functools import wraps
 import json
 import os
+import secrets
 import subprocess
 import threading
 import time
+from flask import (
+    Flask,
+    jsonify,
+    redirect,
+    render_template_string,
+    request,
+    session,
+    url_for,
+)
 import requests
-from flask import Flask, jsonify, render_template_string, request
 
 from sync_to_sheet import (
     WEBHOOK_URL,
@@ -16,6 +26,10 @@ from sync_to_sheet import (
 )
 
 app = Flask(__name__)
+app.secret_key = (
+    os.environ.get("SHELFVIBE_SECRET_KEY") or secrets.token_hex(32)
+)
+APP_PASSCODE = os.environ.get("SHELFVIBE_PASSCODE", "")
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 RESULTS_FILE = os.path.join(BASE_DIR, "results.json")
@@ -23,19 +37,53 @@ KEYS_FILE = os.path.join(BASE_DIR, "api_keys.json")
 DEFAULT_MODEL = "gemini-3.5-flash-lite"
 
 stop_requested = threading.Event()
+run_lock = threading.Lock()
+
+
+def login_required(fn):
+  @wraps(fn)
+  def wrapper(*args, **kwargs):
+    if not APP_PASSCODE:
+      return fn(*args, **kwargs)
+    if session.get("authenticated"):
+      return fn(*args, **kwargs)
+    if request.path.startswith("/api/"):
+      return jsonify({"ok": False, "error": "Authentication required"}), 401
+    return redirect(url_for("login"))
+
+  return wrapper
+
 
 KNOWN_STORE_META = {
     "amazon.in": {"url": "https://www.amazon.in", "currency": "INR"},
     "amazon.com": {"url": "https://www.amazon.com", "currency": "USD"},
-    "Simon & Schuster India": {"url": "https://www.simonandschuster.co.in", "currency": "INR"},
-    "Sapna Infoway Pvt Ltd.": {"url": "https://www.sapnaonline.com", "currency": "INR"},
+    "Simon & Schuster India": {
+        "url": "https://www.simonandschuster.co.in",
+        "currency": "INR",
+    },
+    "Sapna Infoway Pvt Ltd.": {
+        "url": "https://www.sapnaonline.com",
+        "currency": "INR",
+    },
     "CommonFolks": {"url": "https://www.commonfolks.in", "currency": "INR"},
-    "Books Kinokuniya": {"url": "https://singapore.kinokuniya.com", "currency": "SGD"},
-    "Books Kinokuniya UAE": {"url": "https://uae.kinokuniya.com", "currency": "AED"},
+    "Books Kinokuniya": {
+        "url": "https://singapore.kinokuniya.com",
+        "currency": "SGD",
+    },
+    "Books Kinokuniya UAE": {
+        "url": "https://uae.kinokuniya.com",
+        "currency": "AED",
+    },
     "AbeBooks": {"url": "https://www.abebooks.com", "currency": "USD"},
     "BookScouter": {"url": "https://bookscouter.com", "currency": "USD"},
-    "Just Great Books": {"url": "https://www.justgreatbooks.com", "currency": "USD"},
-    "Flatiron Books": {"url": "https://us.macmillan.com/flatironbooks", "currency": "USD"},
+    "Just Great Books": {
+        "url": "https://www.justgreatbooks.com",
+        "currency": "USD",
+    },
+    "Flatiron Books": {
+        "url": "https://us.macmillan.com/flatironbooks",
+        "currency": "USD",
+    },
     "Half Price Books": {"url": "https://www.hpb.com", "currency": "USD"},
     "Alibris": {"url": "https://www.alibris.com", "currency": "USD"},
     "Thriftbooks": {"url": "https://www.thriftbooks.com", "currency": "USD"},
@@ -44,321 +92,461 @@ KNOWN_STORE_META = {
     "Fictionary": {"url": "https://fictionary.com", "currency": "USD"},
     "Books Mandala": {"url": "https://booksmandala.com", "currency": "NPR"},
     "Bedford Books": {"url": "https://www.bedfordbooks.com", "currency": "USD"},
-    "Liberty Bookstore": {"url": "https://www.libertybookstore.com", "currency": "USD"},
+    "Liberty Bookstore": {
+        "url": "https://www.libertybookstore.com",
+        "currency": "USD",
+    },
 }
 
 
 def send_windows_notification(title: str, message: str) -> None:
-    safe_title = title.replace("'", "''")
-    safe_msg = message.replace("'", "''")
-    ps_script = (
-        "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] > $null; "
-        "$template = [Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent([Windows.UI.Notifications.ToastTemplateType]::ToastText02); "
-        "$textNodes = $template.GetElementsByTagName('text'); "
-        f"$textNodes.Item(0).AppendChild($template.CreateTextNode('{safe_title}')) > $null; "
-        f"$textNodes.Item(1).AppendChild($template.CreateTextNode('{safe_msg}')) > $null; "
-        "$toast = [Windows.UI.Notifications.ToastNotification]::new($template); "
-        "[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('Book Price Helper').Show($toast);"
+  safe_title = title.replace("'", "''")
+  safe_msg = message.replace("'", "''")
+  ps_script = (
+      "[Windows.UI.Notifications.ToastNotificationManager,"
+      " Windows.UI.Notifications, ContentType = WindowsRuntime] > $null;"
+      " $template ="
+      " [Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent([Windows.UI.Notifications.ToastTemplateType]::ToastText02);"
+      " $textNodes = $template.GetElementsByTagName('text');"
+      f" $textNodes.Item(0).AppendChild($template.CreateTextNode('{safe_title}'))"
+      " > $null;"
+      f" $textNodes.Item(1).AppendChild($template.CreateTextNode('{safe_msg}'))"
+      " > $null; $toast ="
+      " [Windows.UI.Notifications.ToastNotification]::new($template);"
+      " [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('Book"
+      " Price Helper').Show($toast);"
+  )
+  try:
+    subprocess.run(
+        [
+            "powershell",
+            "-NoProfile",
+            "-WindowStyle",
+            "Hidden",
+            "-Command",
+            ps_script,
+        ],
+        timeout=8,
+        check=False,
     )
-    try:
-        subprocess.run(
-            ["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command", ps_script],
-            timeout=8,
-            check=False,
-        )
-    except Exception:
-        pass
+  except Exception:
+    pass
 
 
 def load_api_keys() -> list:
-    keys = []
-    if os.path.exists(KEYS_FILE):
-        try:
-            with open(KEYS_FILE, "r", encoding="utf-8") as f:
-                data = json.load(f)
-                if isinstance(data, list):
-                    keys = data
-        except Exception:
-            keys = []
+  keys = []
+  if os.path.exists(KEYS_FILE):
+    try:
+      with open(KEYS_FILE, "r", encoding="utf-8") as f:
+        data = json.load(f)
+        if isinstance(data, list):
+          keys = data
+    except Exception:
+      keys = []
 
-    env_path = os.path.join(BASE_DIR, ".env")
-    env_key = os.environ.get("GOOGLE_API_KEY") or os.environ.get("GEMINI_API_KEY") or ""
-    if os.path.exists(env_path):
-        with open(env_path, "r", encoding="utf-8") as ef:
-            for line in ef:
-                line = line.strip()
-                if line and not line.startswith("#") and "=" in line:
-                    k, v = line.split("=", 1)
-                    if k.strip() in ("GOOGLE_API_KEY", "GEMINI_API_KEY"):
-                        env_key = v.strip().strip('"').strip("'")
+  env_path = os.path.join(BASE_DIR, ".env")
+  env_key = os.environ.get("GOOGLE_API_KEY") or os.environ.get("GEMINI_API_KEY") or ""
+  if os.path.exists(env_path):
+    with open(env_path, "r", encoding="utf-8") as ef:
+      for line in ef:
+        line = line.strip()
+        if line and not line.startswith("#") and "=" in line:
+          k, v = line.split("=", 1)
+          if k.strip() in ("GOOGLE_API_KEY", "GEMINI_API_KEY"):
+            env_key = v.strip().strip('"').strip("'")
 
-    if env_key and not any(item.get("key") == env_key for item in keys):
-        keys.insert(0, {"label": "Account 1 (.env)", "key": env_key})
-        save_api_keys(keys)
+  if env_key and not any(item.get("key") == env_key for item in keys):
+    keys.insert(0, {"label": "Account 1 (.env)", "key": env_key})
+    save_api_keys(keys)
 
-    return keys
+  return keys
 
 
 def save_api_keys(keys: list) -> None:
-    with open(KEYS_FILE, "w", encoding="utf-8") as f:
-        json.dump(keys, f, indent=2)
+  with open(KEYS_FILE, "w", encoding="utf-8") as f:
+    json.dump(keys, f, indent=2)
 
 
 def mask_keys_list(keys: list) -> list:
-    out = []
-    for k in keys:
-        raw = k.get("key", "")
-        masked = (raw[:6] + "..." + raw[-4:]) if len(raw) > 10 else "****"
-        out.append({"label": k.get("label", "Account"), "masked": masked})
-    return out
+  out = []
+  for k in keys:
+    raw = k.get("key", "")
+    masked = (raw[:6] + "..." + raw[-4:]) if len(raw) > 10 else "****"
+    out.append({"label": k.get("label", "Account"), "masked": masked})
+  return out
 
 
 def lookup_paperback_isbn(title: str, author: str = "") -> dict:
-    q_title = (title or "").strip()
-    q_author = (author or "").strip()
-    if not q_title:
-        return {"ok": False, "isbn": "", "source": ""}
+  q_title = (title or "").strip()
+  q_author = (author or "").strip()
+  if not q_title:
+    return {"ok": False, "isbn": "", "source": ""}
 
-    # 1) Try OpenLibrary search & editions
-    try:
-        params = {"title": q_title, "limit": 5}
-        if q_author:
-            params["author"] = q_author
-        r = requests.get("https://openlibrary.org/search.json", params=params, timeout=8)
-        docs = (r.json() or {}).get("docs") or []
-        for doc in docs:
-            isbns = doc.get("isbn") or []
-            isbn13s = [x for x in isbns if len(str(x).replace("-", "")) == 13]
-            if isbn13s:
-                return {"ok": True, "isbn": str(isbn13s[0]), "source": "OpenLibrary"}
-            if isbns:
-                return {"ok": True, "isbn": str(isbns[0]), "source": "OpenLibrary"}
-    except Exception:
-        pass
+  try:
+    params = {"title": q_title, "limit": 5}
+    if q_author:
+      params["author"] = q_author
+    r = requests.get(
+        "https://openlibrary.org/search.json", params=params, timeout=8
+    )
+    docs = (r.json() or {}).get("docs") or []
+    for doc in docs:
+      isbns = doc.get("isbn") or []
+      isbn13s = [x for x in isbns if len(str(x).replace("-", "")) == 13]
+      if isbn13s:
+        return {"ok": True, "isbn": str(isbn13s[0]), "source": "OpenLibrary"}
+      if isbns:
+        return {"ok": True, "isbn": str(isbns[0]), "source": "OpenLibrary"}
+  except Exception:
+    pass
 
-    # 2) Fallback to Google Books API
-    try:
-        q = f"intitle:{q_title}" + (f" inauthor:{q_author}" if q_author else "")
-        r = requests.get("https://www.googleapis.com/books/v1/volumes", params={"q": q, "maxResults": 5}, timeout=8)
-        items = (r.json() or {}).get("items") or []
-        for item in items:
-            vol = item.get("volumeInfo") or {}
-            ids = vol.get("industryIdentifiers") or []
-            for ident in ids:
-                if ident.get("type") == "ISBN_13" and ident.get("identifier"):
-                    return {"ok": True, "isbn": ident["identifier"], "source": "Google Books"}
-            for ident in ids:
-                if ident.get("identifier"):
-                    return {"ok": True, "isbn": ident["identifier"], "source": "Google Books"}
-    except Exception:
-        pass
+  try:
+    q = f"intitle:{q_title}" + (f" inauthor:{q_author}" if q_author else "")
+    r = requests.get(
+        "https://www.googleapis.com/books/v1/volumes",
+        params={"q": q, "maxResults": 5},
+        timeout=8,
+    )
+    items = (r.json() or {}).get("items") or []
+    for item in items:
+      vol = item.get("volumeInfo") or {}
+      ids = vol.get("industryIdentifiers") or []
+      for ident in ids:
+        if ident.get("type") == "ISBN_13" and ident.get("identifier"):
+          return {
+              "ok": True,
+              "isbn": ident["identifier"],
+              "source": "Google Books",
+          }
+      for ident in ids:
+        if ident.get("identifier"):
+          return {
+              "ok": True,
+              "isbn": ident["identifier"],
+              "source": "Google Books",
+          }
+  except Exception:
+    pass
 
-    return {"ok": False, "isbn": "", "source": "Not found"}
+  return {"ok": False, "isbn": "", "source": "Not found"}
 
 
 def detect_currency(website: str, country: str, store_name: str) -> str:
-    w = (website or "").lower()
-    c = (country or "").lower()
-    if store_name in KNOWN_STORE_META:
-        return KNOWN_STORE_META[store_name]["currency"]
-    if ".lk" in w or "sri lanka" in c:
-        return "LKR"
-    if ".in" in w or "india" in c:
-        return "INR"
-    if "uae" in w or ".ae" in w or "united arab emirates" in c:
-        return "AED"
-    if ".vn" in w or "vietnam" in c:
-        return "VND"
-    if "mandala" in w or ".np" in w or "nepal" in c:
-        return "NPR"
-    if ".co.uk" in w or "uk" in c:
-        return "GBP"
-    return "USD"
+  w = (website or "").lower()
+  c = (country or "").lower()
+  if store_name in KNOWN_STORE_META:
+    return KNOWN_STORE_META[store_name]["currency"]
+  if ".lk" in w or "sri lanka" in c:
+    return "LKR"
+  if ".in" in w or "india" in c:
+    return "INR"
+  if "uae" in w or ".ae" in w or "united arab emirates" in c:
+    return "AED"
+  if ".vn" in w or "vietnam" in c:
+    return "VND"
+  if "mandala" in w or ".np" in w or "nepal" in c:
+    return "NPR"
+  if ".co.uk" in w or "uk" in c:
+    return "GBP"
+  return "USD"
 
 
 def normalize_url(raw_url: str) -> str:
-    u = (raw_url or "").strip()
-    if not u:
-        return ""
-    if not u.startswith(("http://", "https://")):
-        u = "https://" + u
-    return u
+  u = (raw_url or "").strip()
+  if not u:
+    return ""
+  if not u.startswith(("http://", "https://")):
+    u = "https://" + u
+  return u
 
 
 def get_live_rate_to_lkr(currency: str) -> dict:
-    cur = (currency or "LKR").upper().strip()
-    if cur == "LKR":
-        return {"ok": True, "currency": "LKR", "rate": 1.0, "source": "Local LKR (1:1)"}
-    try:
-        r = requests.get(f"https://open.er-api.com/v6/latest/{cur}", timeout=10)
-        data = r.json()
-        rates = data.get("rates") or {}
-        if "LKR" in rates:
-            return {
-                "ok": True,
-                "currency": cur,
-                "rate": round(float(rates["LKR"]), 4),
-                "source": f"Live FX ({data.get('time_last_update_utc', 'today')[:16]})",
-            }
-    except Exception:
-        pass
+  cur = (currency or "LKR").upper().strip()
+  if cur == "LKR":
+    return {"ok": True, "currency": "LKR", "rate": 1.0, "source": "Local LKR (1:1)"}
+  try:
+    r = requests.get(f"https://open.er-api.com/v6/latest/{cur}", timeout=10)
+    data = r.json()
+    rates = data.get("rates") or {}
+    if "LKR" in rates:
+      return {
+          "ok": True,
+          "currency": cur,
+          "rate": round(float(rates["LKR"]), 4),
+          "source": f"Live FX ({data.get('time_last_update_utc', 'today')[:16]})",
+      }
+  except Exception:
+    pass
 
-    fallback = {"INR": 3.5823, "USD": 300.0, "AED": 81.7, "GBP": 385.0, "SGD": 225.0, "NPR": 2.24, "VND": 0.012}
-    return {"ok": True, "currency": cur, "rate": fallback.get(cur, 1.0), "source": "Fallback rate (offline)"}
+  fallback = {
+      "INR": 3.5823,
+      "USD": 300.0,
+      "AED": 81.7,
+      "GBP": 385.0,
+      "SGD": 225.0,
+      "NPR": 2.24,
+      "VND": 0.012,
+  }
+  return {
+      "ok": True,
+      "currency": cur,
+      "rate": fallback.get(cur, 1.0),
+      "source": "Fallback rate (offline)",
+  }
 
 
 def load_saved_results():
-    if not os.path.exists(RESULTS_FILE):
-        return []
-    try:
-        with open(RESULTS_FILE, "r", encoding="utf-8") as f:
-            data = json.load(f)
-            return data if isinstance(data, list) else []
-    except Exception:
-        return []
+  if not os.path.exists(RESULTS_FILE):
+    return []
+  try:
+    with open(RESULTS_FILE, "r", encoding="utf-8") as f:
+      data = json.load(f)
+      return data if isinstance(data, list) else []
+  except Exception:
+    return []
 
 
 def save_results(results):
-    with open(RESULTS_FILE, "w", encoding="utf-8") as f:
-        json.dump(results, f, indent=2, ensure_ascii=False)
+  with open(RESULTS_FILE, "w", encoding="utf-8") as f:
+    json.dump(results, f, indent=2, ensure_ascii=False)
 
 
 def parse_agent_json(final_text: str) -> dict:
-    cleaned = (final_text or "").strip()
-    if "```" in cleaned:
-        for p in cleaned.split("```"):
-            p_clean = p.replace("json", "", 1).strip()
-            if p_clean.startswith("{"):
-                cleaned = p_clean
-                break
-    start = cleaned.find("{")
-    end = cleaned.rfind("}")
-    if start != -1 and end != -1:
-        try:
-            return json.loads(cleaned[start : end + 1])
-        except Exception:
-            return {}
-    return {}
+  cleaned = (final_text or "").strip()
+  if "```" in cleaned:
+    for p in cleaned.split("```"):
+      p_clean = p.replace("json", "", 1).strip()
+      if p_clean.startswith("{"):
+        cleaned = p_clean
+        break
+  start = cleaned.find("{")
+  end = cleaned.rfind("}")
+  if start != -1 and end != -1:
+    try:
+      return json.loads(cleaned[start : end + 1])
+    except Exception:
+      return {}
+  return {}
 
 
-async def run_browser_price_check(book, store_name, store_url, currency, rate, model_name, api_key, watchlist):
-    from browser_use import Agent, Browser, ChatGoogle  # type: ignore
+async def run_browser_price_check(
+    book, store_name, store_url, currency, rate, model_name, api_key, watchlist
+):
+  from browser_use import Agent, Browser, ChatGoogle  # type: ignore
 
-    title = book["title"]
-    isbn = book.get("isbn", "")
-    author = book.get("author", "")
-    query_text = f"ISBN '{isbn}' or title '{title}'" + (f" by {author}" if author else "")
+  if stop_requested.is_set():
+    raise RuntimeError("STOPPED_BY_USER: Stop requested before starting agent.")
 
-    watch_lines = "\n".join(
-        f"- Row {w['row']}: {w['title']}" + (f" (ISBN: {w['isbn']})" if w.get("isbn") else "")
-        for w in watchlist[:40]
-        if int(w["row"]) != int(book["row"])
+  title = book["title"]
+  isbn = book.get("isbn", "")
+  author = book.get("author", "")
+  query_text = f"ISBN '{isbn}' or title '{title}'" + (
+      f" by {author}" if author else ""
+  )
+
+  watch_lines = "\n".join(
+      f"- Row {w['row']}: {w['title']}"
+      + (f" (ISBN: {w['isbn']})" if w.get("isbn") else "")
+      for w in watchlist[:40]
+      if int(w["row"]) != int(book["row"])
+  )
+
+  bonus_instruction = ""
+  if watch_lines:
+    bonus_instruction = (
+        "\nBONUS WATCHLIST CHECK (NO EXTRA CLICKS): While looking at the search"
+        " results or product page for the main book above, if ANY of these"
+        " other wanted books appear clearly on the current page with an exact"
+        " standalone physical price, include them in 'extra_matches' without"
+        f" opening extra pages:\n{watch_lines}\n"
     )
 
-    bonus_instruction = ""
-    if watch_lines:
-        bonus_instruction = (
-            f"\nBONUS WATCHLIST CHECK (NO EXTRA CLICKS): While looking at the search results or product page "
-            f"for the main book above, if ANY of these other wanted books appear clearly on the current page "
-            f"with an exact standalone physical price, include them in 'extra_matches' without opening extra pages:\n"
-            f"{watch_lines}\n"
-        )
+  task = (
+      f"Go to {store_url} and search for {query_text}. "
+      "Do NOT call js() or cdp() to inspect DOM/HTML; use standard browser"
+      " input/click actions or navigate directly to the site's search URL (for"
+      f" example on OpenCart/luminex.lk, use {store_url}/index.php?route=product/search&search=...). "
+      "Find a standalone physical book listing ONLY (strictly IGNORE Kindle"
+      " eBooks, Audiobooks, Audible, and multi-part box sets unless asked). "
+      "Check Paperback price first if available, and also check Hardback price"
+      " if available. "
+      "Prefer Paperback, EXCEPT if Hardback is cheaper than Paperback (or"
+      " Paperback is unavailable and Hardback is available), select Hardback"
+      " and set is_hardback=true. "
+      f"{bonus_instruction}"
+      "Return ONLY valid JSON with keys: "
+      "found (bool), format ('Paperback' or 'Hardback' or ''), is_hardback"
+      f" (bool), raw_price (number or null), currency ('{currency}'),"
+      " matched_title (str), notes (str), extra_matches (list of objects with"
+      " keys: row (int), title (str), format (str), is_hardback (bool),"
+      " raw_price (number))."
+  )
 
-    task = (
-        f"Go to {store_url} and search for {query_text}. "
-        f"Do NOT call js() or cdp() to inspect DOM/HTML; use standard browser input/click actions or navigate directly to the site's search URL (for example on OpenCart/luminex.lk, use {store_url}/index.php?route=product/search&search=...). "
-        f"Find a standalone physical book listing ONLY (strictly IGNORE Kindle eBooks, Audiobooks, Audible, "
-        f"and multi-part box sets unless asked). "
-        f"Check Paperback price first if available, and also check Hardback price if available. "
-        f"Prefer Paperback, EXCEPT if Hardback is cheaper than Paperback (or Paperback is unavailable and Hardback is available), "
-        f"select Hardback and set is_hardback=true. "
-        f"{bonus_instruction}"
-        f"Return ONLY valid JSON with keys: "
-        f"found (bool), format ('Paperback' or 'Hardback' or ''), is_hardback (bool), "
-        f"raw_price (number or null), currency ('{currency}'), matched_title (str), notes (str), "
-        f"extra_matches (list of objects with keys: row (int), title (str), format (str), is_hardback (bool), raw_price (number))."
-    )
+  llm = ChatGoogle(model=model_name, api_key=api_key)
+  browser = Browser("chromium")
+  agent = Agent(task=task, llm=llm, browser=browser)
 
-    llm = ChatGoogle(model=model_name, api_key=api_key)
-    browser = Browser("chromium")
-    agent = Agent(task=task, llm=llm, browser=browser)
+  async def _on_step_end(agent_instance):
+    if stop_requested.is_set():
+      raise RuntimeError("STOPPED_BY_USER: Stop requested by user.")
+
+  try:
+    history = await agent.run(max_steps=20, on_step_end=_on_step_end)
+  except TypeError:
     history = await agent.run(max_steps=20)
+  finally:
+    try:
+      await browser.close()
+    except Exception:
+      pass
 
-    err_str = " ".join(str(e) for e in (history.errors() or []) if e)
-    final_raw = (history.final_result() or "").strip()
+  if stop_requested.is_set():
+    raise RuntimeError("STOPPED_BY_USER: Stop requested by user.")
 
-    if "429" in err_str or "RESOURCE_EXHAUSTED" in err_str or "Quota exceeded" in err_str:
-        raise RuntimeError("QUOTA_429: " + err_str[:240])
-    if (
-        "503" in err_str
-        or "UNAVAILABLE" in err_str
-        or "ModelUnavailableError" in err_str
-        or "high demand" in err_str.lower()
-    ):
-        raise RuntimeError("OVERLOAD_503: " + err_str[:240])
-    if (
-        "401" in err_str
-        or "403" in err_str
-        or "UNAUTHENTICATED" in err_str
-        or "PERMISSION_DENIED" in err_str
-        or "service account" in err_str.lower()
-    ):
-        raise RuntimeError("AUTH_401: Invalid or disabled API key — " + err_str[:240])
-    if "404" in err_str or "NOT_FOUND" in err_str:
-        raise RuntimeError("MODEL_404: " + err_str[:240])
-    if not final_raw and err_str:
-        raise RuntimeError("AGENT_ERROR: Search did not complete — " + err_str[:240])
+  err_str = " ".join(str(e) for e in (history.errors() or []) if e)
+  if "STOPPED_BY_USER" in err_str:
+    raise RuntimeError("STOPPED_BY_USER: Stop requested by user.")
 
-    parsed = parse_agent_json(final_raw)
-    if not parsed and err_str:
-        raise RuntimeError("AGENT_ERROR: No valid result returned — " + err_str[:240])
+  final_raw = (history.final_result() or "").strip()
 
-    def build_entry(row_num, b_title, b_isbn, item_dict, is_bonus=False):
-        raw_p = item_dict.get("raw_price")
-        det_cur = (item_dict.get("currency") or currency).upper()
-        is_hb = bool(item_dict.get("is_hardback", False))
-        fmt = item_dict.get("format") or ("Hardback" if is_hb else "Paperback")
-        lkr_p = None
-        if raw_p is not None:
-            p_num = float(raw_p)
-            lkr_p = round(p_num, 2) if det_cur == "LKR" else round(p_num * float(rate), 2)
+  if (
+      "429" in err_str
+      or "RESOURCE_EXHAUSTED" in err_str
+      or "Quota exceeded" in err_str
+  ):
+    raise RuntimeError("QUOTA_429: " + err_str[:240])
+  if (
+      "503" in err_str
+      or "UNAVAILABLE" in err_str
+      or "ModelUnavailableError" in err_str
+      or "high demand" in err_str.lower()
+  ):
+    raise RuntimeError("OVERLOAD_503: " + err_str[:240])
+  if (
+      "401" in err_str
+      or "403" in err_str
+      or "UNAUTHENTICATED" in err_str
+      or "PERMISSION_DENIED" in err_str
+      or "service account" in err_str.lower()
+  ):
+    raise RuntimeError(
+        "AUTH_401: Invalid or disabled API key — " + err_str[:240]
+    )
+  if "404" in err_str or "NOT_FOUND" in err_str:
+    raise RuntimeError("MODEL_404: " + err_str[:240])
+  if not final_raw and err_str:
+    raise RuntimeError("AGENT_ERROR: Search did not complete — " + err_str[:240])
 
-        note_text = item_dict.get("notes", "")
-        if is_bonus:
-            note_text = f"[Bonus match seen while searching '{title}'] {note_text}".strip()
+  parsed = parse_agent_json(final_raw)
+  if not parsed and err_str:
+    raise RuntimeError(
+        "AGENT_ERROR: No valid result returned — " + err_str[:240]
+    )
 
-        return {
-            "row": int(row_num),
-            "title": b_title,
-            "isbn": b_isbn,
-            "store": store_name,
-            "store_url": store_url,
-            "found": bool(item_dict.get("found", raw_p is not None)),
-            "format": fmt,
-            "is_hardback": is_hb,
-            "raw_price": raw_p,
-            "currency": det_cur,
-            "lkr_price": lkr_p,
-            "matched_title": item_dict.get("matched_title", b_title),
-            "notes": note_text,
-        }
+  def build_entry(row_num, b_title, b_isbn, item_dict, is_bonus=False):
+    raw_p = item_dict.get("raw_price")
+    det_cur = (item_dict.get("currency") or currency).upper()
+    is_hb = bool(item_dict.get("is_hardback", False))
+    fmt = item_dict.get("format") or ("Hardback" if is_hb else "Paperback")
+    lkr_p = None
+    if raw_p is not None:
+      p_num = float(raw_p)
+      lkr_p = (
+          round(p_num, 2) if det_cur == "LKR" else round(p_num * float(rate), 2)
+      )
 
-    main_res = build_entry(book["row"], title, isbn, parsed, is_bonus=False)
+    note_text = item_dict.get("notes", "")
+    if is_bonus:
+      note_text = f"[Bonus match seen while searching '{title}'] {note_text}".strip()
 
-    bonus_results = []
-    watch_by_row = {int(w["row"]): w for w in watchlist}
-    for extra in parsed.get("extra_matches") or []:
-        try:
-            e_row = int(extra.get("row"))
-            if e_row in watch_by_row and e_row != int(book["row"]) and extra.get("raw_price") is not None:
-                w_book = watch_by_row[e_row]
-                bonus_results.append(
-                    build_entry(e_row, w_book["title"], w_book.get("isbn", ""), extra, is_bonus=True)
-                )
-        except Exception:
-            continue
+    return {
+        "row": int(row_num),
+        "title": b_title,
+        "isbn": b_isbn,
+        "store": store_name,
+        "store_url": store_url,
+        "found": bool(item_dict.get("found", raw_p is not None)),
+        "format": fmt,
+        "is_hardback": is_hb,
+        "raw_price": raw_p,
+        "currency": det_cur,
+        "lkr_price": lkr_p,
+        "matched_title": item_dict.get("matched_title", b_title),
+        "notes": note_text,
+    }
 
-    return main_res, bonus_results
+  main_res = build_entry(book["row"], title, isbn, parsed, is_bonus=False)
+
+  bonus_results = []
+  watch_by_row = {int(w["row"]): w for w in watchlist}
+  for extra in parsed.get("extra_matches") or []:
+    try:
+      e_row = int(extra.get("row"))
+      if (
+          e_row in watch_by_row
+          and e_row != int(book["row"])
+          and extra.get("raw_price") is not None
+      ):
+        w_book = watch_by_row[e_row]
+        bonus_results.append(
+            build_entry(
+                e_row,
+                w_book["title"],
+                w_book.get("isbn", ""),
+                extra,
+                is_bonus=True,
+            )
+        )
+    except Exception:
+      continue
+
+  return main_res, bonus_results
+
+
+LOGIN_HTML = """
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ShelfVibe — Unlock</title>
+  <style>
+    body {
+      font-family: "Plus Jakarta Sans", "Segoe UI", system-ui, sans-serif;
+      background: #070913; color: #f8fafc; display: grid; place-items: center;
+      min-height: 100vh; margin: 0; padding: 16px;
+    }
+    .box {
+      background: rgba(18, 23, 42, 0.88); border: 1px solid rgba(148, 163, 184, 0.22);
+      border-radius: 22px; padding: 28px; width: 100%; max-width: 380px;
+      box-shadow: 0 20px 45px rgba(0, 0, 0, 0.65);
+    }
+    h2 { margin: 0 0 8px; font-size: 22px; }
+    p { color: #94a3b8; font-size: 13.5px; margin: 0 0 16px; line-height: 1.5; }
+    input {
+      width: 100%; padding: 10px 12px; border-radius: 12px;
+      border: 1px solid rgba(148, 163, 184, 0.25); background: #090d1a;
+      color: #fff; font-size: 14px; margin-bottom: 12px; box-sizing: border-box;
+    }
+    button {
+      width: 100%; padding: 10px 14px; border: none; border-radius: 12px;
+      background: linear-gradient(125deg, #a855f7 0%, #ec4899 50%, #06b6d4 100%);
+      color: #fff; font-weight: 700; font-size: 14px; cursor: pointer;
+    }
+    .err { color: #fb7185; font-size: 13px; margin-bottom: 10px; font-weight: 600; }
+  </style>
+</head>
+<body>
+  <form class="box" method="POST">
+    <h2>ShelfVibe Private Access</h2>
+    <p>Enter your passcode to unlock your personal book & price checker.</p>
+    {% if error %}<div class="err">{{ error }}</div>{% endif %}
+    <input type="password" name="passcode" placeholder="Enter passcode" autofocus required />
+    <button type="submit">Unlock ShelfVibe</button>
+  </form>
+</body>
+</html>
+"""
 
 
 HTML_PAGE = """
@@ -1485,7 +1673,7 @@ HTML_PAGE = """
     document.getElementById("stopStoreBtn").disabled = true;
     document.getElementById("stopBookMultiBtn").disabled = true;
     await fetch("/api/stop", { method: "POST" });
-    logMsg("Stop requested — saving found results...");
+    logMsg("Stop requested — halting cleanly and saving found results...");
   }
 
   async function checkByStore() {
@@ -1746,6 +1934,10 @@ HTML_PAGE = """
   async function reloadSheetData() {
     logMsg("Refreshing books, bookstores & API keys...");
     const res = await fetch("/api/init");
+    if (res.status === 401) {
+      window.location.href = "/login";
+      return;
+    }
     const data = await res.json();
     apiKeys = data.keys || [];
     stores = data.stores || [];
@@ -1769,155 +1961,209 @@ HTML_PAGE = """
 """
 
 
+@app.route("/login", methods=["GET", "POST"])
+def login():
+  error = ""
+  if request.method == "POST":
+    entered = request.form.get("passcode", "")
+    if APP_PASSCODE and secrets.compare_digest(entered, APP_PASSCODE):
+      session["authenticated"] = True
+      return redirect(url_for("home"))
+    error = "Incorrect passcode."
+  return render_template_string(LOGIN_HTML, error=error)
+
+
+@app.route("/logout")
+def logout():
+  session.clear()
+  return redirect(url_for("login"))
+
+
 @app.route("/")
+@login_required
 def home():
-    return render_template_string(HTML_PAGE)
+  return render_template_string(HTML_PAGE)
 
 
 @app.route("/api/stop", methods=["POST"])
+@login_required
 def api_stop():
-    stop_requested.set()
-    return jsonify({"ok": True, "stopping": True})
+  stop_requested.set()
+  return jsonify({"ok": True, "stopping": True})
 
 
 @app.route("/api/isbn-lookup")
+@login_required
 def api_isbn_lookup():
-    title = request.args.get("title", "")
-    author = request.args.get("author", "")
-    return jsonify(lookup_paperback_isbn(title=title, author=author))
+  title = request.args.get("title", "")
+  author = request.args.get("author", "")
+  return jsonify(lookup_paperback_isbn(title=title, author=author))
 
 
 @app.route("/api/keys", methods=["POST"])
+@login_required
 def api_add_key():
-    body = request.get_json(force=True) or {}
-    label = (body.get("label") or "").strip() or "New Account"
-    key = (body.get("key") or "").strip()
-    if not key:
-        return jsonify({"ok": False, "error": "Empty key"}), 400
+  body = request.get_json(force=True) or {}
+  label = (body.get("label") or "").strip() or "New Account"
+  key = (body.get("key") or "").strip()
+  if not key:
+    return jsonify({"ok": False, "error": "Empty key"}), 400
 
-    keys = load_api_keys()
-    keys.append({"label": label, "key": key})
-    save_api_keys(keys)
-    return jsonify({"ok": True, "keys": mask_keys_list(keys)})
+  keys = load_api_keys()
+  keys.append({"label": label, "key": key})
+  save_api_keys(keys)
+  return jsonify({"ok": True, "keys": mask_keys_list(keys)})
 
 
 @app.route("/api/keys/<int:key_idx>", methods=["PUT", "DELETE"])
+@login_required
 def api_update_or_delete_key(key_idx: int):
-    keys = load_api_keys()
-    if key_idx < 0 or key_idx >= len(keys):
-        return jsonify({"ok": False, "error": "Key index out of range"}), 404
+  keys = load_api_keys()
+  if key_idx < 0 or key_idx >= len(keys):
+    return jsonify({"ok": False, "error": "Key index out of range"}), 404
 
-    if request.method == "DELETE":
-        keys.pop(key_idx)
-        save_api_keys(keys)
-        return jsonify({"ok": True, "keys": mask_keys_list(keys)})
-
-    body = request.get_json(force=True) or {}
-    new_label = (body.get("label") or "").strip()
-    new_key = (body.get("key") or "").strip()
-
-    if new_label:
-        keys[key_idx]["label"] = new_label
-    if new_key:
-        keys[key_idx]["key"] = new_key
-
+  if request.method == "DELETE":
+    keys.pop(key_idx)
     save_api_keys(keys)
     return jsonify({"ok": True, "keys": mask_keys_list(keys)})
 
+  body = request.get_json(force=True) or {}
+  new_label = (body.get("label") or "").strip()
+  new_key = (body.get("key") or "").strip()
+
+  if new_label:
+    keys[key_idx]["label"] = new_label
+  if new_key:
+    keys[key_idx]["key"] = new_key
+
+  save_api_keys(keys)
+  return jsonify({"ok": True, "keys": mask_keys_list(keys)})
+
 
 @app.route("/api/init")
+@login_required
 def api_init():
-    keys = load_api_keys()
-    masked_keys = mask_keys_list(keys)
+  keys = load_api_keys()
+  masked_keys = mask_keys_list(keys)
 
-    stores = []
-    books = []
-    try:
-        resp = requests.get(WEBHOOK_URL, timeout=25)
-        data = resp.json()
-        if data.get("ok"):
-            books = data.get("books") or []
-            seller_map = {s["name"].lower(): s for s in (data.get("sellers") or [])}
-            seen = set()
+  stores = []
+  books = []
+  try:
+    resp = requests.get(WEBHOOK_URL, timeout=25)
+    data = resp.json()
+    if data.get("ok"):
+      books = data.get("books") or []
+      seller_map = {s["name"].lower(): s for s in (data.get("sellers") or [])}
+      seen = set()
 
-            for col in (data.get("store_columns") or []):
-                seen.add(col.lower())
-                s_info = seller_map.get(col.lower(), {})
-                raw_site = s_info.get("website") or KNOWN_STORE_META.get(col, {}).get("url", "")
-                website = normalize_url(raw_site)
-                currency = detect_currency(website, s_info.get("country", ""), col)
-                stores.append({"name": col, "website": website, "currency": currency})
+      for col in data.get("store_columns") or []:
+        seen.add(col.lower())
+        s_info = seller_map.get(col.lower(), {})
+        raw_site = s_info.get("website") or KNOWN_STORE_META.get(col, {}).get(
+            "url", ""
+        )
+        website = normalize_url(raw_site)
+        currency = detect_currency(website, s_info.get("country", ""), col)
+        stores.append({"name": col, "website": website, "currency": currency})
 
-            for s in (data.get("sellers") or []):
-                if s["name"].lower() not in seen:
-                    website = normalize_url(s.get("website", ""))
-                    currency = detect_currency(website, s.get("country", ""), s["name"])
-                    stores.append({"name": s["name"], "website": website, "currency": currency})
-    except Exception as exc:
-        print("Warning: could not fetch live sheet data:", exc)
+      for s in data.get("sellers") or []:
+        if s["name"].lower() not in seen:
+          website = normalize_url(s.get("website", ""))
+          currency = detect_currency(
+              website, s.get("country", ""), s["name"]
+          )
+          stores.append(
+              {"name": s["name"], "website": website, "currency": currency}
+          )
+  except Exception as exc:
+    print("Warning: could not fetch live sheet data:", exc)
 
-    results = load_saved_results()
-    for r in results:
-        r.setdefault("store", "amazon.in")
-        r.setdefault("store_url", "https://www.amazon.in")
+  results = load_saved_results()
+  for r in results:
+    r.setdefault("store", "amazon.in")
+    r.setdefault("store_url", "https://www.amazon.in")
 
-    return jsonify({"keys": masked_keys, "stores": stores, "books": books, "results": results})
+  return jsonify({
+      "keys": masked_keys,
+      "stores": stores,
+      "books": books,
+      "results": results,
+  })
 
 
 @app.route("/api/rate")
+@login_required
 def api_rate():
-    return jsonify(get_live_rate_to_lkr(request.args.get("currency", "LKR")))
+  return jsonify(get_live_rate_to_lkr(request.args.get("currency", "LKR")))
 
 
 @app.route("/api/books/add", methods=["POST"])
+@login_required
 def api_add_book():
-    body = request.get_json(force=True) or {}
-    try:
-        res = add_book_to_sheet(
-            title=body.get("title", ""),
-            author=body.get("author", ""),
-            isbn=body.get("isbn", ""),
-            publisher=body.get("publisher", ""),
-        )
-        return jsonify(res)
-    except Exception as exc:
-        return jsonify({"ok": False, "error": str(exc)}), 500
+  body = request.get_json(force=True) or {}
+  try:
+    res = add_book_to_sheet(
+        title=body.get("title", ""),
+        author=body.get("author", ""),
+        isbn=body.get("isbn", ""),
+        publisher=body.get("publisher", ""),
+    )
+    return jsonify(res)
+  except Exception as exc:
+    return jsonify({"ok": False, "error": str(exc)}), 500
 
 
 @app.route("/api/stores/add", methods=["POST"])
+@login_required
 def api_add_store():
-    body = request.get_json(force=True) or {}
-    try:
-        res = add_store_to_sheet(
-            name=body.get("name", ""),
-            website=body.get("website", ""),
-            country=body.get("country", "Sri Lanka"),
-            contact_person=body.get("contact_person", ""),
-            whatsapp=body.get("whatsapp", ""),
-            email=body.get("email", ""),
-        )
-        return jsonify(res)
-    except Exception as exc:
-        return jsonify({"ok": False, "error": str(exc)}), 500
+  body = request.get_json(force=True) or {}
+  try:
+    res = add_store_to_sheet(
+        name=body.get("name", ""),
+        website=body.get("website", ""),
+        country=body.get("country", "Sri Lanka"),
+        contact_person=body.get("contact_person", ""),
+        whatsapp=body.get("whatsapp", ""),
+        email=body.get("email", ""),
+    )
+    return jsonify(res)
+  except Exception as exc:
+    return jsonify({"ok": False, "error": str(exc)}), 500
 
 
 @app.route("/api/books/bought", methods=["POST"])
+@login_required
 def api_mark_bought():
-    body = request.get_json(force=True) or {}
-    try:
-        res = mark_book_bought(
-            row=int(body.get("row") or 0),
-            title=body.get("title", ""),
-            purchased_from=body.get("purchased_from", ""),
-            bought_price=body.get("bought_price"),
-        )
-        return jsonify(res)
-    except Exception as exc:
-        return jsonify({"ok": False, "error": str(exc)}), 500
+  body = request.get_json(force=True) or {}
+  try:
+    res = mark_book_bought(
+        row=int(body.get("row") or 0),
+        title=body.get("title", ""),
+        purchased_from=body.get("purchased_from", ""),
+        bought_price=body.get("bought_price"),
+    )
+    return jsonify(res)
+  except Exception as exc:
+    return jsonify({"ok": False, "error": str(exc)}), 500
 
 
 @app.route("/api/check", methods=["POST"])
+@login_required
 def api_check():
+  if not run_lock.acquire(blocking=False):
+    return (
+        jsonify({
+            "ok": False,
+            "error": (
+                "A price check is already running. Click Stop Run & Keep Found"
+                " first."
+            ),
+            "results": load_saved_results(),
+        }),
+        409,
+    )
+
+  try:
     stop_requested.clear()
 
     body = request.get_json(force=True) or {}
@@ -1933,92 +2179,132 @@ def api_check():
 
     keys = load_api_keys()
     if not keys:
-        return jsonify({"ok": False, "error": "No API keys saved.", "results": load_saved_results()}), 400
+      return (
+          jsonify({
+              "ok": False,
+              "error": "No API keys saved.",
+              "results": load_saved_results(),
+          }),
+          400,
+      )
     if key_index < 0 or key_index >= len(keys):
-        key_index = 0
+      key_index = 0
 
     existing = load_saved_results()
-    by_key = {f"{item.get('row')}::{item.get('store', 'amazon.in')}": item for item in existing}
+    by_key = {
+        f"{item.get('row')}::{item.get('store', 'amazon.in')}": item
+        for item in existing
+    }
     bonus_total = 0
     stop_reason = ""
     stopped_by_user = False
 
     for book in books:
+      if stop_requested.is_set():
+        stopped_by_user = True
+        break
+
+      completed_book = False
+      attempts = 0
+      max_attempts = (len(keys) * 2) if auto_switch else 1
+
+      while attempts < max_attempts:
         if stop_requested.is_set():
+          stopped_by_user = True
+          break
+
+        current_key = keys[key_index]["key"]
+        try:
+          main_res, bonus_list = asyncio.run(
+              run_browser_price_check(
+                  book,
+                  store_name,
+                  store_url,
+                  currency,
+                  rate,
+                  model_name,
+                  current_key,
+                  watchlist,
+              )
+          )
+          by_key[f"{main_res['row']}::{store_name}"] = main_res
+          for b_item in bonus_list:
+            b_key = f"{b_item['row']}::{store_name}"
+            if b_key not in by_key:
+              by_key[b_key] = b_item
+              bonus_total += 1
+
+          merged = sorted(
+              by_key.values(),
+              key=lambda x: (int(x.get("row", 0)), x.get("store", "")),
+          )
+          save_results(merged)
+          completed_book = True
+          break
+        except Exception as exc:
+          msg = str(exc)
+          if "STOPPED_BY_USER" in msg or stop_requested.is_set():
             stopped_by_user = True
             break
+          attempts += 1
+          is_switchable = (
+              "QUOTA_429" in msg or "AUTH_401" in msg or "OVERLOAD_503" in msg
+          )
+          if auto_switch and attempts < max_attempts and is_switchable:
+            if "OVERLOAD_503" in msg:
+              time.sleep(2)
+            old_label = keys[key_index]["label"]
+            key_index = (key_index + 1) % len(keys)
+            print(
+                f"[Auto-Switch] {old_label} hit {msg.split(':', 1)[0]},"
+                f" switching to {keys[key_index]['label']}..."
+            )
+            continue
+          merged = sorted(
+              by_key.values(),
+              key=lambda x: (int(x.get("row", 0)), x.get("store", "")),
+          )
+          save_results(merged)
+          stop_reason = (
+              f"Stopped on '{book['title']}' ({keys[key_index]['label']}):"
+              f" {msg}"
+          )
+          break
 
-        completed_book = False
-        attempts = 0
-        max_attempts = (len(keys) * 2) if auto_switch else 1
+      if stopped_by_user or stop_reason or not completed_book:
+        break
 
-        while attempts < max_attempts:
-            if stop_requested.is_set():
-                stopped_by_user = True
-                break
-
-            current_key = keys[key_index]["key"]
-            try:
-                main_res, bonus_list = asyncio.run(
-                    run_browser_price_check(
-                        book, store_name, store_url, currency, rate, model_name, current_key, watchlist
-                    )
-                )
-                by_key[f"{main_res['row']}::{store_name}"] = main_res
-                for b_item in bonus_list:
-                    b_key = f"{b_item['row']}::{store_name}"
-                    if b_key not in by_key:
-                        by_key[b_key] = b_item
-                        bonus_total += 1
-
-                merged = sorted(by_key.values(), key=lambda x: (int(x.get("row", 0)), x.get("store", "")))
-                save_results(merged)
-                completed_book = True
-                break
-            except Exception as exc:
-                msg = str(exc)
-                attempts += 1
-                is_switchable = ("QUOTA_429" in msg or "AUTH_401" in msg or "OVERLOAD_503" in msg)
-                if auto_switch and attempts < max_attempts and is_switchable:
-                    if "OVERLOAD_503" in msg:
-                        time.sleep(2)
-                    old_label = keys[key_index]["label"]
-                    key_index = (key_index + 1) % len(keys)
-                    print(f"[Auto-Switch] {old_label} hit {msg.split(':', 1)[0]}, switching to {keys[key_index]['label']}...")
-                    continue
-                merged = sorted(by_key.values(), key=lambda x: (int(x.get("row", 0)), x.get("store", "")))
-                save_results(merged)
-                stop_reason = f"Stopped on '{book['title']}' ({keys[key_index]['label']}): {msg}"
-                break
-
-        if stopped_by_user or stop_reason or not completed_book:
-            break
-
-    merged = sorted(by_key.values(), key=lambda x: (int(x.get("row", 0)), x.get("store", "")))
+    merged = sorted(
+        by_key.values(),
+        key=lambda x: (int(x.get("row", 0)), x.get("store", "")),
+    )
     summary_msg = (
         f"Stopped early ({len(merged)} saved result(s) ready)."
         if (stopped_by_user or stop_reason)
-        else f"Finished checking {store_name} ({len(merged)} saved result(s), {bonus_total} bonus)."
+        else (
+            f"Finished checking {store_name} ({len(merged)} saved result(s),"
+            f" {bonus_total} bonus)."
+        )
     )
     send_windows_notification("Book Price Helper", summary_msg)
 
     if stopped_by_user:
-        return jsonify({
-            "ok": True,
-            "stopped_by_user": True,
-            "results": merged,
-            "bonus_count": bonus_total,
-            "active_key_index": key_index,
-        })
+      return jsonify({
+          "ok": True,
+          "stopped_by_user": True,
+          "results": merged,
+          "bonus_count": bonus_total,
+          "active_key_index": key_index,
+      })
 
     if stop_reason:
-        return jsonify({
-            "ok": False,
-            "error": stop_reason,
-            "results": merged,
-            "bonus_count": bonus_total,
-            "active_key_index": key_index,
-        })
+      return jsonify({
+          "ok": False,
+          "error": stop_reason,
+          "results": merged,
+          "bonus_count": bonus_total,
+          "active_key_index": key_index,
+      })
 
     return jsonify({
         "ok": True,
@@ -2026,35 +2312,46 @@ def api_check():
         "bonus_count": bonus_total,
         "active_key_index": key_index,
     })
+  finally:
+    run_lock.release()
 
 
 @app.route("/api/sync", methods=["POST"])
+@login_required
 def api_sync():
-    body = request.get_json(force=True) or {}
-    default_store = body.get("default_store") or "amazon.in"
-    results = body.get("results")
-    if results is None:
-        results = load_saved_results()
+  body = request.get_json(force=True) or {}
+  default_store = body.get("default_store") or "amazon.in"
+  results = body.get("results")
+  if results is None:
+    results = load_saved_results()
 
-    grouped = {}
-    for item in results:
-        col = item.get("store") or default_store
-        grouped.setdefault(col, []).append(item)
+  grouped = {}
+  for item in results:
+    col = item.get("store") or default_store
+    grouped.setdefault(col, []).append(item)
 
-    try:
-        for col, items in grouped.items():
-            sync_results_to_sheet(items, store=col)
-        return jsonify({"ok": True, "synced_stores": list(grouped.keys()), "synced_count": len(results)})
-    except Exception as exc:
-        return jsonify({"ok": False, "error": str(exc)}), 500
+  try:
+    for col, items in grouped.items():
+      sync_results_to_sheet(items, store=col)
+    return jsonify({
+        "ok": True,
+        "synced_stores": list(grouped.keys()),
+        "synced_count": len(results),
+    })
+  except Exception as exc:
+    return jsonify({"ok": False, "error": str(exc)}), 500
 
 
 @app.route("/api/clear", methods=["POST"])
+@login_required
 def api_clear():
-    save_results([])
-    return jsonify({"ok": True})
+  save_results([])
+  return jsonify({"ok": True})
 
 
 if __name__ == "__main__":
-    print("Open http://127.0.0.1:5000 in your browser.")
-    app.run(host="127.0.0.1", port=5000, debug=False)
+  print(
+      "Open http://127.0.0.1:5000 locally or via your Tailscale IP on port"
+      " 5000."
+  )
+  app.run(host="0.0.0.0", port=5000, debug=False)
