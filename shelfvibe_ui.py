@@ -172,6 +172,7 @@ SIDEBAR_AND_NAV_SNIPPET = """
     font-size: 14px;
     font-weight: 600;
     cursor: pointer;
+    margin-bottom: 8px;
   }
   .sv-sidebar-backdrop {
     display: none;
@@ -220,14 +221,17 @@ SIDEBAR_AND_NAV_SNIPPET = """
   }
   .sv-drawer-link {
     display: block;
+    width: 100%;
+    text-align: left;
     padding: 11px 14px;
     border-radius: 10px;
     color: #e2e8f0;
-    text-decoration: none;
-    font-size: 14px;
-    font-weight: 500;
     background: rgba(255, 255, 255, 0.03);
     border: 1px solid rgba(255, 255, 255, 0.06);
+    font-size: 14px;
+    font-weight: 500;
+    cursor: pointer;
+    box-sizing: border-box;
   }
   .sv-drawer-link:hover {
     border-color: #a855f7;
@@ -235,13 +239,6 @@ SIDEBAR_AND_NAV_SNIPPET = """
   }
   @media (max-width: 860px) {
     .sv-drawer-toggle { display: inline-flex; }
-    nav .nav-links,
-    nav .nav-items,
-    header .nav-links,
-    .top-nav-links,
-    .nav-pills {
-      display: none !important;
-    }
   }
 </style>
 
@@ -251,12 +248,7 @@ SIDEBAR_AND_NAV_SNIPPET = """
     <span>ShelfVibe Menu</span>
     <button type="button" class="sv-drawer-close" id="svSidebarClose">&times;</button>
   </div>
-  <a class="sv-drawer-link" href="/">Home</a>
-  <a class="sv-drawer-link" href="/by-bookstore">By Bookstore</a>
-  <a class="sv-drawer-link" href="/compare-book">Compare Book</a>
-  <a class="sv-drawer-link" href="/manager">Add &amp; Mark Bought</a>
-  <a class="sv-drawer-link" href="/results">Results &amp; Sync</a>
-  <a class="sv-drawer-link" href="/api-keys">API Keys</a>
+  <div id="svDynamicDrawerItems"></div>
 </aside>
 
 <script>
@@ -264,7 +256,8 @@ SIDEBAR_AND_NAV_SNIPPET = """
     const drawer = document.getElementById('svSidebarDrawer');
     const backdrop = document.getElementById('svSidebarBackdrop');
     const closeBtn = document.getElementById('svSidebarClose');
-    if (!drawer || !backdrop) return;
+    const listContainer = document.getElementById('svDynamicDrawerItems');
+    if (!drawer || !backdrop || !listContainer) return;
 
     function openDrawer() {
       drawer.classList.add('open');
@@ -275,7 +268,42 @@ SIDEBAR_AND_NAV_SNIPPET = """
       backdrop.classList.remove('open');
     }
 
-    const headerTarget = document.querySelector('header, nav, .topbar, .navbar');
+    const candidates = Array.from(document.querySelectorAll('nav a, nav button, header a, header button, [role="tab"], .nav-link, .tab-btn'));
+    const menuLabels = ['home', 'by bookstore', 'compare book', 'add & mark bought', 'results & sync', 'api keys', 'refresh sheet'];
+    const matched = [];
+
+    menuLabels.forEach((labelText) => {
+      const found = candidates.find((el) => {
+        if (el.id === 'svMobileMenuBtn' || el.closest('#svSidebarDrawer')) return false;
+        const txt = (el.innerText || el.textContent || '').trim().toLowerCase();
+        return txt === labelText || txt.startsWith(labelText);
+      });
+      if (found) matched.push(found);
+    });
+
+    const itemsToRender = matched.length > 0 ? matched : candidates.filter((el) => {
+      if (el.id === 'svMobileMenuBtn' || el.closest('#svSidebarDrawer')) return false;
+      const txt = (el.innerText || '').trim();
+      return txt.length > 0 && txt.length < 35;
+    });
+
+    itemsToRender.forEach((origEl) => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'sv-drawer-link';
+      btn.textContent = (origEl.innerText || origEl.textContent || '').trim();
+      btn.addEventListener('click', () => {
+        closeDrawer();
+        if (origEl.tagName === 'A' && origEl.href && !origEl.href.endsWith('#')) {
+          window.location.href = origEl.href;
+        } else {
+          origEl.click();
+        }
+      });
+      listContainer.appendChild(btn);
+    });
+
+    const headerTarget = document.querySelector('header, nav, .topbar, .navbar') || document.body;
     if (headerTarget && !document.getElementById('svMobileMenuBtn')) {
       const btn = document.createElement('button');
       btn.type = 'button';
@@ -283,7 +311,11 @@ SIDEBAR_AND_NAV_SNIPPET = """
       btn.className = 'sv-drawer-toggle';
       btn.innerHTML = '&#9776; Menu';
       btn.addEventListener('click', openDrawer);
-      headerTarget.insertBefore(btn, headerTarget.firstChild);
+      if (headerTarget === document.body) {
+        document.body.insertBefore(btn, document.body.firstChild);
+      } else {
+        headerTarget.insertBefore(btn, headerTarget.firstChild);
+      }
     }
 
     if (closeBtn) closeBtn.addEventListener('click', closeDrawer);
